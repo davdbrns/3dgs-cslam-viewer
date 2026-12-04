@@ -14,6 +14,7 @@ import viser.transforms as tf
 
 from . import dropzone
 from .debug_view import DebugView
+from .legend import legend_image
 from .runs import Agent, Run, align_gt, ate_rmse, discover, estimate_up, gt_pairs
 from .splats import is_splat_ply, load_points, load_splats
 
@@ -27,6 +28,7 @@ PLAYBACK_HZ = 30
 NO_AGENT = "(no trajectories loaded)"
 CAMERA_MODES = ("Free", "Agent", "Chase", "Top-down")
 SHOW_ALL = "All"
+LEGEND_WIDTH = 400  # px of the map legend image in the control panel
 
 HELP = """Drop `.ply` maps or whole run folders anywhere on this window.
 
@@ -54,6 +56,9 @@ class RunLayer:
     scale: float  # rough scene size, sets frustum size and orbit distance
     maps: dict[Path, MapLayer] = field(default_factory=dict)
     map_toggles: dict[Path, viser.GuiCheckboxHandle] = field(default_factory=dict)
+    loading: set[Path] = field(default_factory=set)  # maps being read or sent right now
+    legend_image: viser.GuiImageHandle | None = None
+    legend_note: viser.GuiMarkdownHandle | None = None
     traj_nodes: list = field(default_factory=list)
     cam_nodes: list = field(default_factory=list)
     loop_nodes: list = field(default_factory=list)
@@ -67,6 +72,7 @@ class Viewer:
         self.server.gui.configure_theme(control_width="large")
         self.runs: dict[str, RunLayer] = {}
         self.lock = threading.RLock()
+        self.load_lock = threading.Lock()  # one map load at a time, so showing "All" does not spike memory
         self.up = np.array([0.0, 0.0, 1.0])
         self._run_counter = 0
         self._framed_once = False
@@ -195,25 +201,33 @@ class Viewer:
         with self.lock:
             self.runs[key] = layer
 
+        gui = self.server.gui
         with folder:
             if len(run.map_paths) > 1:
                 labels = [run.map_label(p) for p in run.map_paths]
-                switch = self.server.gui.add_button_group(
-                    "Show map", (*labels, SHOW_ALL), hint="Show only this map (the checkboxes below allow any mix)")
-                switch.on_click(lambda e, layer=layer, labels=labels: self._show_only(layer, labels, e.target.value))
+                switch = gui.add_dropdown("Show map", (*labels, SHOW_ALL), initial_value=labels[0],
+                                          hint="Show only this map (the checkboxes below allow any mix). "
+                                               "A map is loaded the first time it is shown.")
+                switch.on_update(lambda _, layer=layer, labels=labels: self._show_only(layer, labels, switch.value))
+            if run.map_legends:
+                layer.legend_image = gui.add_image(np.zeros((1, LEGEND_WIDTH, 3), np.uint8), visible=False)
+                layer.legend_note = gui.add_markdown("")
             for i, path in enumerate(run.map_paths):
-                # A run with a map switch starts with only its first map visible.
-                toggle = self.server.gui.add_checkbox(run.map_label(path), initial_value=i == 0 or len(run.map_paths) == 1,
-                                                      disabled=True, hint="loading...")
+                # A run with a map switch starts with only its first map visible; the others load when shown.
+                toggle = gui.add_checkbox(run.map_label(path), initial_value=i == 0 or len(run.map_paths) == 1,
+                                          hint="not loaded yet: loads when shown")
                 layer.map_toggles[path] = toggle
                 self._bind_map_toggle(layer, path, toggle)
             self._add_trajectories(layer)
             self.server.gui.add_button("Remove", icon=viser.Icon.TRASH, color="red").on_click(
                 lambda _: self._remove_run(key))
         self._refresh_agents()
+        self._update_legend(layer)
 
         for path in run.map_paths:
-            self._load_map(layer, path)
+            if layer.map_toggles[path].value:
+                with self.load_lock:
+                    self._load_map(layer, path)
 
         if not self._framed_once and key in self.runs:
             self._framed_once = True
@@ -222,6 +236,8 @@ class Viewer:
 
     def _load_map(self, layer: RunLayer, path: Path) -> None:
         toggle = layer.map_toggles[path]
+        layer.loading.add(path)
+        toggle.disabled, toggle.hint = True, "loading..."
         notes = [c.add_notification("Loading map", path.name, loading=True, with_close_button=False)
                  for c in self.server.get_clients().values()]
         try:
@@ -231,9 +247,11 @@ class Viewer:
                 s = load_points(path, int(self.max_points.value))
         except Exception as e:  # noqa: BLE001 - shown to the user instead of crashing the thread
             toggle.hint = f"failed: {e}"
+            toggle.disabled = False
             self._notify(f"Could not load {path.name}", str(e), error=True)
             return
         finally:
+            layer.loading.discard(path)
             for n in notes:
                 n.remove()
         if layer.key not in self.runs:
@@ -260,6 +278,21 @@ class Viewer:
         for path, label in zip(layer.run.map_paths, labels):
             layer.map_toggles[path].value = choice == SHOW_ALL or label == choice
 
+    def _update_legend(self, layer: RunLayer) -> None:
+        """Legends (and notes) of the run's visible scalar maps, stacked in the run's folder."""
+        if layer.legend_image is None:
+            return
+        shown = [p for p in layer.run.map_paths if p in layer.run.map_legends and layer.map_toggles[p].value]
+        if not shown:
+            layer.legend_image.visible = False
+            layer.legend_note.content = ""
+            return
+        specs = [layer.run.map_legends[p] for p in shown]
+        layer.legend_image.image = np.concatenate([legend_image(s, LEGEND_WIDTH) for s in specs])
+        layer.legend_image.visible = True
+        layer.legend_note.content = "  \n".join(f"**{layer.run.map_label(p)}**: {s['note']}"
+                                                for p, s in zip(shown, specs) if s.get("note"))
+
     def _apply_point_size(self) -> None:
         size = float(self.point_size.value)
         for layer in list(self.runs.values()):
@@ -268,11 +301,21 @@ class Viewer:
                     m.handle.point_size = size
                     m.radii[:] = size
 
-    @staticmethod
-    def _bind_map_toggle(layer: RunLayer, path: Path, toggle: viser.GuiCheckboxHandle) -> None:
+    def _bind_map_toggle(self, layer: RunLayer, path: Path, toggle: viser.GuiCheckboxHandle) -> None:
+        def load():
+            with self.load_lock:
+                if toggle.value and path not in layer.maps and layer.key in self.runs:
+                    self._load_map(layer, path)  # releases the claim when done
+                else:
+                    layer.loading.discard(path)  # hidden again before its turn came
+
         def update(_):
             if path in layer.maps:
                 layer.maps[path].handle.visible = toggle.value
+            elif toggle.value and path not in layer.loading:
+                layer.loading.add(path)  # claimed now, so a second click does not start another load
+                threading.Thread(target=load, daemon=True).start()
+            self._update_legend(layer)
         toggle.on_update(update)
 
     def _reload_all_maps(self) -> None:

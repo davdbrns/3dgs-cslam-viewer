@@ -30,11 +30,9 @@ class Loops:
 class DebugData:
     """Per-frame evaluation data for one agent's frames (manifest "debug" block, see README)."""
     frames: dict[str, np.ndarray]  # time_s, is_test, psnr, ... one entry per agent keyframe
-    image_dirs: dict[str, Path]    # "render" / "gt" / "error" -> folder with NNNN.jpg
-    error_max: float = 0.4
-    error_colormap: str = "inferno"
-    views_cap: int | None = None
-    colorbar_path: Path | None = None  # 1-pixel-high PNG with the error colormap, left = 0
+    image_dirs: dict[str, Path]    # "render" / "gt" / "error" / "depth_error" -> folder with NNNN.jpg
+    image_legends: dict[str, dict] = field(default_factory=dict)  # kind -> legend spec (legend.py)
+    gs_stats: dict | None = None
 
     @property
     def count(self) -> int:
@@ -52,6 +50,7 @@ class Run:
     loops: Loops | None = None
     map_labels: dict[Path, str] = field(default_factory=dict)
     debug: DebugData | None = None
+    map_legends: dict[Path, dict] = field(default_factory=dict)  # legend spec (legend.py) per scalar map
 
     def map_label(self, path: Path) -> str:
         return self.map_labels.get(path, path.stem)
@@ -112,7 +111,16 @@ def load_run(root: Path) -> Run:
             loops = Loops(z["src_pos"], z["tgt_pos"], z["accepted"].astype(bool), z["intra"].astype(bool))
 
     labels = {root / k: v for k, v in manifest.get("map_labels", {}).items()}
-    return Run(root.name, maps, agents, loops, labels, load_debug(root, manifest.get("debug")))
+    legends = {root / k: resolve_legend(root, v) for k, v in manifest.get("map_legends", {}).items()}
+    return Run(root.name, maps, agents, loops, labels, load_debug(root, manifest.get("debug")), legends)
+
+
+def resolve_legend(root: Path, spec: dict) -> dict:
+    """Legend spec with its color bar path made absolute."""
+    spec = dict(spec)
+    if spec.get("colorbar"):
+        spec["colorbar"] = root / spec["colorbar"]
+    return spec
 
 
 def load_debug(root: Path, block: dict | None) -> DebugData | None:
@@ -121,9 +129,13 @@ def load_debug(root: Path, block: dict | None) -> DebugData | None:
     z = np.load(root / block["frames"])
     frames = {k: z[k] for k in z.files}
     dirs = {kind: root / rel for kind, rel in block.get("images", {}).items()}
-    colorbar = root / block["error_colorbar"] if "error_colorbar" in block else None
-    return DebugData(frames, dirs, float(block.get("error_max", 0.4)), block.get("error_colormap", "inferno"),
-                     block.get("views_cap"), colorbar)
+    legends = {kind: resolve_legend(root, spec) for kind, spec in block.get("image_legends", {}).items()}
+    if "error" not in legends and "error_colorbar" in block:  # older manifests: one fixed error color bar
+        legends["error"] = resolve_legend(root, {
+            "title": f"error per pixel ({block.get('error_colormap', 'inferno')})",
+            "colorbar": block["error_colorbar"],
+            "ticks": [[0.0, "0"], [1.0, f">= {float(block.get('error_max', 0.4)):g}"]]})
+    return DebugData(frames, dirs, legends, block.get("gs_stats"))
 
 
 def gt_pairs(agent: Agent) -> tuple[np.ndarray, np.ndarray]:

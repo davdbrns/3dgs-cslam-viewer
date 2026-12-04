@@ -1,5 +1,5 @@
 """Per-frame debug tiles for runs with a manifest "debug" block: stacked time plots with a needle at the
-current frame, and the render / ground truth / error images of the current frame.
+current frame, and the render / ground truth / color error / depth error images of the current frame.
 
 Both tiles are viser panels (movable, dockable windows). Updates are throttled so playback stays smooth:
 the plots are re-sent at most PLOT_HZ times per second and the images at most IMAGE_HZ times per second;
@@ -13,16 +13,18 @@ import imageio.v3 as iio
 import numpy as np
 import plotly.graph_objects as go
 import viser
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 from plotly.subplots import make_subplots
 
+from .legend import BG, FG, font, legend_image
 from .runs import DebugData
 
 PLOT_HZ = 4.0
 IMAGE_HZ = 10.0
 PANEL_WIDTH = 560
-PLOT_HEIGHT = 640     # px; five stacked rows
-CELL_W, CELL_H = 320, 240  # each image in the 2x2 grid
+ROW_HEIGHT = 78       # px per stacked plot row
+CELL_W, CELL_H = 320, 240  # each image in the grid
+LEGEND_H = 120             # legend row under the error images
 NEEDLE_COLOR = "#d62728"
 TRAIN_COLOR, TEST_COLOR = "#1f77b4", "#ff7f0e"
 
@@ -30,11 +32,17 @@ TRAIN_COLOR, TEST_COLOR = "#1f77b4", "#ff7f0e"
 ROWS = [
     ("PSNR dB", None),  # filled in specially: train and test
     ("turn °/s", [("turn_rate_dps", "turn rate", "#444444", 1.0)]),
+    ("speed m/s", [("speed_mps", "speed", "#2ca02c", 1.0)]),
+    ("sharpness", [("sharpness", "sharpness (Laplacian var.)", "#e377c2", 1.0)]),
     ("brightness", [("brightness", "mean brightness", "#8c564b", 1.0)]),
     ("moving %", [("person", "people", "#d62728", 100.0), ("vehicle", "vehicles", "#9467bd", 100.0),
                   ("bike", "bikes", "#17becf", 100.0)]),
     ("sky %", [("no_depth", "no depth", "#7f7f7f", 100.0), ("sky", "sky (segmentation)", "#1f77b4", 100.0)]),
+    ("depth err m", [("depth_err_med", "median |render - sensor depth|", "#bcbd22", 1.0)]),
+    ("floaters %", [("floater_frac", "render in front of sensor depth", "#d62728", 100.0)]),
 ]
+# Image grid: (kind, row, col); legends of the two error kinds go in the row below them.
+GRID = (("render", 0, 0), ("gt", 0, 1), ("error", 1, 0), ("depth_error", 1, 1))
 
 
 class DebugView:
@@ -47,19 +55,21 @@ class DebugView:
         f = data.frames
         self.time = np.asarray(f["time_s"], float)
         self.figure = self._build_figure()
+        self.plot_height = self.figure.layout.height
 
         gui = server.gui
         self.plot_panel = gui.add_panel()
         with self.plot_panel.add_tab("Plots", icon=viser.Icon.CHART_LINE):
             gui.add_markdown(f"**{title}**: PSNR per image and possible causes. "
                              "The red needle marks the current frame.")
-            self.plot = gui.add_plotly(self.figure, aspect=(PANEL_WIDTH - 40) / PLOT_HEIGHT)
+            self.plot = gui.add_plotly(self.figure, aspect=(PANEL_WIDTH - 40) / self.plot_height)
         self.image_panel = gui.add_panel()
         with self.image_panel.add_tab("Images", icon=viser.Icon.PHOTO):
             self.info = gui.add_markdown("")
-            self.legend = self._error_legend()
+            self.legends = self._legends()
             self.grid = gui.add_image(self._compose({}), format="jpeg", jpeg_quality=85)
-            gui.add_markdown("Top: render | ground truth. Bottom: error |render − gt| (mean over RGB) | its color scale.")
+            gui.add_markdown("Top: render | ground truth. Middle: color error | depth error (rendered vs. sensor "
+                             "depth; red = the render has something in front of the measured surface).")
         try:
             server.gui.main_panel.dock_left()
             self.plot_panel.dock_right()
@@ -98,37 +108,35 @@ class DebugView:
             self._move_needle(target)
 
     def _compose(self, images: dict) -> np.ndarray:
-        """2x2 grid: render | gt over error | color legend. Missing images stay dark grey."""
-        grid = np.full((2 * CELL_H, 2 * CELL_W, 3), 40, np.uint8)
-        for kind, (r, c) in (("render", (0, 0)), ("gt", (0, 1)), ("error", (1, 0))):
+        """Grid: render | gt, color error | depth error, and the two error legends below.
+        Missing images stay dark grey."""
+        grid = np.full((2 * CELL_H + LEGEND_H, 2 * CELL_W, 3), BG[0], np.uint8)
+        for kind, r, c in GRID:
             if kind in images:
                 img = Image.fromarray(images[kind][..., :3]).resize((CELL_W, CELL_H), Image.BILINEAR)
                 grid[r * CELL_H:(r + 1) * CELL_H, c * CELL_W:(c + 1) * CELL_W] = np.asarray(img)
-        grid[CELL_H:, CELL_W:] = self.legend if hasattr(self, "legend") else 40
+        for c, legend in enumerate(getattr(self, "legends", [])):
+            grid[2 * CELL_H:, c * CELL_W:(c + 1) * CELL_W] = legend
         return grid
 
-    def _error_legend(self) -> np.ndarray:
-        """Color bar of the error maps (the export's colorbar PNG, so the colors match exactly),
-        labelled 0 and error_max."""
-        img = Image.new("RGB", (CELL_W, CELL_H), (40, 40, 40))
-        draw = ImageDraw.Draw(img)
-        try:
-            font = ImageFont.load_default(size=15)
-        except TypeError:  # Pillow < 10.1 has no sized default font
-            font = ImageFont.load_default()
-        path = self.data.colorbar_path
-        if path is not None and path.exists():
-            bar = Image.open(path).convert("RGB").resize((CELL_W - 40, 40), Image.BILINEAR)
-            img.paste(bar, (20, CELL_H // 2 - 20))
-            draw.text((20, CELL_H // 2 + 28), "0", fill=(230, 230, 230), font=font)
-            draw.text((CELL_W - 75, CELL_H // 2 + 28), f">= {self.data.error_max:g}", fill=(230, 230, 230), font=font)
-        draw.text((20, CELL_H // 2 - 50), f"error per pixel ({self.data.error_colormap})", fill=(230, 230, 230),
-                  font=font)
-        return np.asarray(img)
+    def _legends(self) -> list[np.ndarray]:
+        """Legends of the color error and depth error images, drawn from the export's color bars so the
+        colors match exactly."""
+        out = []
+        for kind in ("error", "depth_error"):
+            spec = self.data.image_legends.get(kind)
+            if spec is not None:
+                out.append(legend_image(spec, CELL_W, LEGEND_H))
+                continue
+            img = Image.new("RGB", (CELL_W, LEGEND_H), BG)
+            ImageDraw.Draw(img).text((12, 12), f"no {kind.replace('_', ' ')} images in this run", fill=FG,
+                                     font=font())
+            out.append(np.asarray(img))
+        return out
 
     def _show_images(self, i: int) -> None:
         images = {}
-        for kind in ("render", "gt", "error"):
+        for kind, *_ in GRID:
             try:
                 images[kind] = iio.imread(self.data.image_path(kind, i))
             except (FileNotFoundError, OSError, KeyError):
@@ -138,15 +146,15 @@ class DebugView:
         split = "test (held out)" if bool(f["is_test"][i]) else "train"
         lines = [f"**Frame {i + 1} / {self.data.count}** · t = {self.time[i]:.1f} s · **{split}**",
                  f"PSNR {f['psnr'][i]:.2f} dB · SSIM {f['ssim'][i]:.3f} · LPIPS {f['lpips'][i]:.3f}"]
-        extra = []
-        if "turn_rate_dps" in f:
-            extra.append(f"turn {f['turn_rate_dps'][i]:.1f} °/s")
-        if "pose_err_px" in f:
-            extra.append(f"timing error ≈ {f['pose_err_px'][i]:.1f} px")
-        if "brightness" in f:
-            extra.append(f"brightness {f['brightness'][i]:.0f}")
+        fmt = {"speed_mps": "speed {:.2f} m/s", "turn_rate_dps": "turn {:.1f} °/s",
+               "pose_err_px": "timing error ≈ {:.1f} px", "sharpness": "sharpness {:.0f}",
+               "brightness": "brightness {:.0f}"}
+        extra = [text.format(f[k][i]) for k, text in fmt.items() if k in f]
         if extra:
             lines.append(" · ".join(extra))
+        if "depth_err_med" in f:
+            lines.append(f"depth error {f['depth_err_med'][i]:.2f} m · floaters {f['floater_frac'][i] * 100:.1f} % "
+                         f"of {f['depth_valid'][i] * 100:.0f} % compared pixels")
         self.info.content = "  \n".join(lines)
 
     def _move_needle(self, i: int) -> None:
@@ -174,10 +182,20 @@ class DebugView:
                                                line=dict(color=color, width=1)), row=row, col=1)
         fig.add_shape(type="line", xref="x", yref="paper", x0=t[0], x1=t[0], y0=0, y1=1,
                       line=dict(color=NEEDLE_COLOR, width=1.5))
-        for row, (title, _) in enumerate(rows, start=1):
+        # No figure legend (it would take the rows' space): each row is labelled with its series names
+        # in their colors, in its top left corner.
+        for row, (title, series) in enumerate(rows, start=1):
             fig.update_yaxes(title_text=title, title_standoff=4, row=row, col=1)
+            if series is None:
+                names = [("train", TRAIN_COLOR), ("test (held out)", TEST_COLOR)]
+            else:
+                names = [(name, color) for key, name, color, _ in series if key in f]
+            axis = "" if row == 1 else str(row)
+            fig.add_annotation(xref=f"x{axis} domain", yref=f"y{axis} domain", x=0.005, y=1.0, xanchor="left",
+                               yanchor="top", showarrow=False, bgcolor="rgba(255,255,255,0.75)",
+                               text="  ".join(f'<span style="color:{c}">{n}</span>' for n, c in names))
         fig.update_xaxes(title_text="time (s)", row=len(rows), col=1)
-        fig.update_layout(margin=dict(l=55, r=10, t=10, b=40), height=PLOT_HEIGHT, autosize=True,
-                          template="plotly_white", legend=dict(orientation="h", y=-0.1, font=dict(size=10)),
+        fig.update_layout(margin=dict(l=55, r=10, t=10, b=40), height=ROW_HEIGHT * len(rows) + 50, autosize=True,
+                          template="plotly_white", showlegend=False,
                           font=dict(size=10), uirevision="keep", hovermode="x unified")
         return fig

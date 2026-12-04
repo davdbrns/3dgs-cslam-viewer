@@ -43,24 +43,35 @@ A PLY without the 3DGS fields is drawn as a point cloud (*Point size* under **Vi
 
 ### Debug runs
 
-A manifest can name its maps and carry per-frame evaluation data for agent 0 (one entry per keyframe):
+A manifest can name its maps, give scalar maps a color legend, and carry per-frame evaluation data for agent 0 (one entry per keyframe):
 
 ```json
 {
-  "maps": ["maps/gs.ply", "maps/depth.ply", "maps/views.ply"],
-  "map_labels": {"maps/gs.ply": "3DGS", "maps/depth.ply": "Depth points", "maps/views.ply": "Views per point"},
+  "maps": ["maps/gs.ply", "maps/depth.ply", "maps/views.ply", "maps/gs_size.ply"],
+  "map_labels": {"maps/gs.ply": "3DGS", "maps/depth.ply": "Depth points", "maps/views.ply": "Views per point",
+                 "maps/gs_size.ply": "Gaussian size"},
+  "map_legends": {
+    "maps/gs_size.ply": {"title": "Gaussian size: largest axis, 1 sigma", "colorbar": "maps/legends/gs_size.png",
+                         "ticks": [[0, "<=5 mm"], [0.5, "5 cm"], [1, ">=50 cm"]],
+                         "special": [[[90, 90, 90], "label of a color outside the bar"]], "note": "markdown"}
+  },
   "debug": {
     "frames": "debug/frames.npz",
-    "images": {"render": "debug/render", "gt": "debug/gt", "error": "debug/error"},
-    "error_max": 0.4, "error_colormap": "inferno", "error_colorbar": "debug/error_colorbar.png"
+    "images": {"render": "debug/render", "gt": "debug/gt", "error": "debug/error", "depth_error": "debug/depth_error"},
+    "image_legends": {"error": {"title": "...", "colorbar": "debug/legends/error.png", "ticks": [[0, "0"], [1, ">= 0.4"]]},
+                      "depth_error": {"...": "same fields"}}
   }
 }
 ```
 
-`frames.npz` holds `time_s`, `is_test`, `psnr`, `ssim`, `lpips` and optionally `turn_rate_dps`, `pose_err_px`, `brightness`, `person`, `vehicle`, `bike` (shares 0-1), `no_depth`, `sky` (shares 0-1). Images are `NNNN.jpg` by keyframe index. Such runs get two extra tiles (movable, dockable panels):
+A color bar is a 1-pixel-high PNG, left end = tick position 0. Older manifests with `error_max` / `error_colorbar` still work.
 
-- **Plots**: PSNR per image (train line, test dots) stacked over turn rate, brightness, moving objects and sky, with a red needle at the current frame through all rows.
-- **Images**: render | ground truth over error map | its color scale, for the current frame, with the frame's metrics.
+`frames.npz` holds `time_s`, `is_test`, `psnr`, `ssim`, `lpips` and optionally `turn_rate_dps`, `speed_mps`, `sharpness`, `pose_err_px`, `brightness`, `person`, `vehicle`, `bike`, `no_depth`, `sky` (shares 0-1), `depth_err_med` (m), `floater_frac`, `depth_valid` (shares 0-1). Images are `NNNN.jpg` by keyframe index. Such runs get two extra tiles (movable, dockable panels):
+
+- **Plots**: PSNR per image (train line, test dots) stacked over turn rate, speed, sharpness, brightness, moving objects, sky, depth error and floaters, with a red needle at the current frame through all rows. Rows without data are left out.
+- **Images**: render | ground truth, color error | depth error (rendered vs. sensor depth), and both color scales, for the current frame, with the frame's metrics.
+
+Only the first map of a multi-map run loads at start; the others load the first time they are shown. The legends (and notes) of the visible scalar maps appear under *Show map*.
 
 The tiles follow the *Keyframe* slider and playback. ~/mapping/debug/export_viewer_run.py on the cluster writes these folders.
 
@@ -75,7 +86,7 @@ The tiles follow the *Keyframe* slider and playback. ~/mapping/debug/export_view
 | Gravity down | View > Gravity down (auto: mean camera up of all agents, snapped to the nearest world axis; override with *Up axis*) |
 | Follow an agent | Follow agent > pick agent, move the *Keyframe* slider or press *Play* |
 | Camera mode | Follow agent > *Camera*: Free, Agent (its view), Chase (above and behind, looking down at it), Top-down |
-| Switch maps | Layers > run > *Show map* (one click; the checkboxes below allow any mix) |
+| Switch maps | Layers > run > *Show map* dropdown (the checkboxes below allow any mix) |
 | Best-quality view | Follow agent > Snap to nearest agent view (closest keyframe pose to the current camera) |
 
 In every camera mode except *Agent*, a frustum marks the agent's pose. *Chase distance* and *Top-down height* start from the scene size. *Level horizon* (agent view) replaces the agent's roll with gravity up; chase and top-down always follow the agent's heading on the ground plane.
