@@ -27,11 +27,34 @@ class Loops:
 
 
 @dataclass
+class DebugData:
+    """Per-frame evaluation data for one agent's frames (manifest "debug" block, see README)."""
+    frames: dict[str, np.ndarray]  # time_s, is_test, psnr, ... one entry per agent keyframe
+    image_dirs: dict[str, Path]    # "render" / "gt" / "error" -> folder with NNNN.jpg
+    error_max: float = 0.4
+    error_colormap: str = "inferno"
+    views_cap: int | None = None
+    colorbar_path: Path | None = None  # 1-pixel-high PNG with the error colormap, left = 0
+
+    @property
+    def count(self) -> int:
+        return len(self.frames["time_s"])
+
+    def image_path(self, kind: str, index: int) -> Path:
+        return self.image_dirs[kind] / f"{index:04d}.jpg"
+
+
+@dataclass
 class Run:
     name: str
     map_paths: list[Path]
     agents: list[Agent] = field(default_factory=list)
     loops: Loops | None = None
+    map_labels: dict[Path, str] = field(default_factory=dict)
+    debug: DebugData | None = None
+
+    def map_label(self, path: Path) -> str:
+        return self.map_labels.get(path, path.stem)
 
 
 def discover(paths: list[Path]) -> list[Run]:
@@ -88,7 +111,19 @@ def load_run(root: Path) -> Run:
         if len(z["src_pos"]):
             loops = Loops(z["src_pos"], z["tgt_pos"], z["accepted"].astype(bool), z["intra"].astype(bool))
 
-    return Run(root.name, maps, agents, loops)
+    labels = {root / k: v for k, v in manifest.get("map_labels", {}).items()}
+    return Run(root.name, maps, agents, loops, labels, load_debug(root, manifest.get("debug")))
+
+
+def load_debug(root: Path, block: dict | None) -> DebugData | None:
+    if not block:
+        return None
+    z = np.load(root / block["frames"])
+    frames = {k: z[k] for k in z.files}
+    dirs = {kind: root / rel for kind, rel in block.get("images", {}).items()}
+    colorbar = root / block["error_colorbar"] if "error_colorbar" in block else None
+    return DebugData(frames, dirs, float(block.get("error_max", 0.4)), block.get("error_colormap", "inferno"),
+                     block.get("views_cap"), colorbar)
 
 
 def gt_pairs(agent: Agent) -> tuple[np.ndarray, np.ndarray]:

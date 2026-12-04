@@ -13,8 +13,9 @@ import viser
 import viser.transforms as tf
 
 from . import dropzone
+from .debug_view import DebugView
 from .runs import Agent, Run, align_gt, ate_rmse, discover, estimate_up, gt_pairs
-from .splats import load_splats
+from .splats import is_splat_ply, load_points, load_splats
 
 AGENT_COLORS = [(31, 119, 180), (255, 127, 14), (44, 160, 44), (214, 39, 40), (148, 103, 189),
                 (140, 86, 75), (227, 119, 194), (127, 127, 127), (188, 189, 34), (23, 190, 207)]
@@ -24,6 +25,8 @@ AXES = {"+z": (0, 0, 1), "-z": (0, 0, -1), "+y": (0, 1, 0), "-y": (0, -1, 0), "+
 FRUSTUM_FOV, FRUSTUM_ASPECT = np.deg2rad(60.0), 4 / 3
 PLAYBACK_HZ = 30
 NO_AGENT = "(no trajectories loaded)"
+CAMERA_MODES = ("Free", "Agent", "Chase", "Top-down")
+SHOW_ALL = "All"
 
 HELP = """Drop `.ply` maps or whole run folders anywhere on this window.
 
@@ -37,8 +40,9 @@ class MapLayer:
     opacities: np.ndarray
     radii: np.ndarray
     bounds: np.ndarray
-    handle: viser.GaussianSplatHandle
+    handle: viser.GaussianSplatHandle | viser.PointCloudHandle
     toggle: viser.GuiCheckboxHandle
+    is_points: bool = False
 
 
 @dataclass
@@ -57,7 +61,8 @@ class RunLayer:
 
 
 class Viewer:
-    def __init__(self, host: str, port: int, upload_port: int, max_splats: int, min_opacity: float):
+    def __init__(self, host: str, port: int, upload_port: int, max_splats: int, min_opacity: float,
+                 max_points: int = 4_000_000):
         self.server = viser.ViserServer(host=host, port=port, label="3DGS C-SLAM viewer")
         self.server.gui.configure_theme(control_width="large")
         self.runs: dict[str, RunLayer] = {}
@@ -71,8 +76,12 @@ class Viewer:
         self.kf_pos = 0.0
         self.playing = False
         self._syncing_slider = False
+        self.camera_mode = "Agent"
+        self.debug: DebugView | None = None
+        self.debug_key: str | None = None   # run whose debug tiles are shown
+        self._view_distances_set = False
 
-        self._build_gui(max_splats, min_opacity)
+        self._build_gui(max_splats, min_opacity, max_points)
         self.server.scene.on_click(modifier="cmd/ctrl")(self._on_ctrl_click)
         self.server.on_client_connect(self._on_connect)
         self.follow_marker = self.server.scene.add_camera_frustum(
@@ -83,7 +92,7 @@ class Viewer:
 
     # GUI ------------------------------------------------------------------------------------
 
-    def _build_gui(self, max_splats: int, min_opacity: float) -> None:
+    def _build_gui(self, max_splats: int, min_opacity: float, max_points: int) -> None:
         gui = self.server.gui
         gui.add_markdown(HELP)
 
@@ -93,6 +102,8 @@ class Viewer:
             self.max_splats = gui.add_number("Max splats / map", initial_value=max_splats, min=1_000, step=100_000,
                                              hint="Maps above this are pruned to their most visible splats")
             self.min_opacity = gui.add_slider("Min opacity", min=0.0, max=0.5, step=0.01, initial_value=min_opacity)
+            self.max_points = gui.add_number("Max points / map", initial_value=max_points, min=1_000, step=500_000,
+                                             hint="Point-cloud maps above this keep a fixed random subset")
             gui.add_button("Reload maps with these settings").on_click(lambda _: self._reload_all_maps())
 
         with gui.add_folder("View"):
@@ -102,6 +113,9 @@ class Viewer:
             gui.add_button("Frame all", icon=viser.Icon.FOCUS_CENTERED).on_click(lambda e: self.frame_all())
             self.fov = gui.add_slider("FOV (deg)", min=20.0, max=120.0, step=1.0, initial_value=60.0)
             self.fov.on_update(lambda _: self._apply_fov())
+            self.point_size = gui.add_slider("Point size", min=0.005, max=0.5, step=0.005, initial_value=0.06,
+                                             hint="Size of point-cloud map points, in world units")
+            self.point_size.on_update(lambda _: self._apply_point_size())
 
         with gui.add_folder("Follow agent"):
             self.agent_choice = gui.add_dropdown("Agent", (NO_AGENT,), initial_value=NO_AGENT)
@@ -113,10 +127,18 @@ class Viewer:
             self.play_button = gui.add_button("Play", icon=viser.Icon.PLAYER_PLAY, disabled=True)
             self.play_button.on_click(lambda _: self._set_playing(not self.playing))
             self.speed = gui.add_slider("Speed (kf/s)", min=1.0, max=60.0, step=1.0, initial_value=10.0)
-            self.follow = gui.add_checkbox("Camera follows agent", initial_value=True)
-            self.follow.on_update(lambda _: self._show_pose())
+            self.camera_buttons = gui.add_button_group(
+                "Camera", CAMERA_MODES,
+                hint="Free: your own camera, a frustum marks the agent. Agent: the agent's view. "
+                     "Chase: above and behind the agent, looking down at it. Top-down: straight down onto the agent")
+            self.camera_buttons.on_click(lambda e: self._set_camera_mode(e.target.value))
+            self.chase_distance = gui.add_slider("Chase distance", min=0.1, max=50.0, step=0.1, initial_value=6.0,
+                                                 hint="Distance behind the agent; the height is half of it")
+            self.chase_distance.on_update(lambda _: self._show_pose())
+            self.top_height = gui.add_slider("Top-down height", min=0.5, max=300.0, step=0.5, initial_value=40.0)
+            self.top_height.on_update(lambda _: self._show_pose())
             self.level = gui.add_checkbox("Level horizon", initial_value=True,
-                                          hint="Off: use the agent's exact roll instead of gravity up")
+                                          hint="Agent view only. Off: use the agent's exact roll instead of gravity up")
             self.level.on_update(lambda _: self._show_pose())
             gui.add_button("Snap to nearest agent view", icon=viser.Icon.CAMERA).on_click(self._on_snap)
 
@@ -174,8 +196,15 @@ class Viewer:
             self.runs[key] = layer
 
         with folder:
-            for path in run.map_paths:
-                toggle = self.server.gui.add_checkbox(path.stem, initial_value=True, disabled=True, hint="loading...")
+            if len(run.map_paths) > 1:
+                labels = [run.map_label(p) for p in run.map_paths]
+                switch = self.server.gui.add_button_group(
+                    "Show map", (*labels, SHOW_ALL), hint="Show only this map (the checkboxes below allow any mix)")
+                switch.on_click(lambda e, layer=layer, labels=labels: self._show_only(layer, labels, e.target.value))
+            for i, path in enumerate(run.map_paths):
+                # A run with a map switch starts with only its first map visible.
+                toggle = self.server.gui.add_checkbox(run.map_label(path), initial_value=i == 0 or len(run.map_paths) == 1,
+                                                      disabled=True, hint="loading...")
                 layer.map_toggles[path] = toggle
                 self._bind_map_toggle(layer, path, toggle)
             self._add_trajectories(layer)
@@ -196,7 +225,10 @@ class Viewer:
         notes = [c.add_notification("Loading map", path.name, loading=True, with_close_button=False)
                  for c in self.server.get_clients().values()]
         try:
-            s = load_splats(path, int(self.max_splats.value), float(self.min_opacity.value))
+            if is_splat_ply(path):
+                s = load_splats(path, int(self.max_splats.value), float(self.min_opacity.value))
+            else:
+                s = load_points(path, int(self.max_points.value))
         except Exception as e:  # noqa: BLE001 - shown to the user instead of crashing the thread
             toggle.hint = f"failed: {e}"
             self._notify(f"Could not load {path.name}", str(e), error=True)
@@ -206,12 +238,35 @@ class Viewer:
                 n.remove()
         if layer.key not in self.runs:
             return  # removed while loading
-        handle = self.server.scene.add_gaussian_splats(
-            f"/runs/{layer.key}/maps/{path.stem}", s.centers, s.covariances, s.rgbs, s.opacities,
-            visible=toggle.value)
-        layer.maps[path] = MapLayer(s.centers, s.opacities, s.radii, s.bounds, handle, toggle)
-        toggle.hint = f"{len(s.centers) / 1e6:.2f}M of {s.total / 1e6:.2f}M splats shown"
+        name = f"/runs/{layer.key}/maps/{path.stem}"
+        if hasattr(s, "covariances"):
+            handle = self.server.scene.add_gaussian_splats(name, s.centers, s.covariances, s.rgbs, s.opacities,
+                                                           visible=toggle.value)
+            layer.maps[path] = MapLayer(s.centers, s.opacities, s.radii, s.bounds, handle, toggle)
+            toggle.hint = f"{len(s.centers) / 1e6:.2f}M of {s.total / 1e6:.2f}M splats shown"
+        else:
+            size = float(self.point_size.value)
+            # float32: the default float16 rounds coordinates of a few hundred metres to ~25 cm.
+            handle = self.server.scene.add_point_cloud(name, s.centers, s.colors, point_size=size,
+                                                       point_shape="square", precision="float32",
+                                                       visible=toggle.value)
+            ones = np.ones((len(s.centers), 1), np.float32)
+            layer.maps[path] = MapLayer(s.centers, ones, np.full(len(s.centers), size, np.float32), s.bounds,
+                                        handle, toggle, is_points=True)
+            toggle.hint = f"{len(s.centers) / 1e6:.2f}M of {s.total / 1e6:.2f}M points shown"
         toggle.disabled = False
+
+    def _show_only(self, layer: RunLayer, labels: list[str], choice: str) -> None:
+        for path, label in zip(layer.run.map_paths, labels):
+            layer.map_toggles[path].value = choice == SHOW_ALL or label == choice
+
+    def _apply_point_size(self) -> None:
+        size = float(self.point_size.value)
+        for layer in list(self.runs.values()):
+            for m in layer.maps.values():
+                if m.is_points:
+                    m.handle.point_size = size
+                    m.radii[:] = size
 
     @staticmethod
     def _bind_map_toggle(layer: RunLayer, path: Path, toggle: viser.GuiCheckboxHandle) -> None:
@@ -327,6 +382,8 @@ class Viewer:
             return
         layer.frame.remove()
         layer.folder.remove()
+        if self.debug_key == key:
+            self._close_debug()
         self._refresh_agents()
 
     # Follow agent ---------------------------------------------------------------------------
@@ -352,8 +409,17 @@ class Viewer:
             self.kf_slider.disabled = self.play_button.disabled = True
             self.follow_marker.visible = False
             self.kf_info.content = ""
+            self._close_debug()
             return
         layer, agent = self.agent
+        self._update_debug(layer, agent)
+        if not self._view_distances_set:
+            # Chase / top-down distances follow the scene size until the first agent picks them.
+            self._view_distances_set = True
+            self.chase_distance.max = max(50.0, round(0.2 * layer.scale, 1))
+            self.chase_distance.value = float(np.clip(0.02 * layer.scale, 0.3, 20.0))
+            self.top_height.max = max(300.0, round(layer.scale, 1))
+            self.top_height.value = float(np.clip(0.1 * layer.scale, 2.0, 150.0))
         last = max(len(agent.c2w) - 1, 1)
         self._syncing_slider = True
         self.kf_slider.value = min(self.kf_slider.value, last)
@@ -383,6 +449,8 @@ class Viewer:
             time.sleep(1.0 / PLAYBACK_HZ)
             now = time.perf_counter()
             dt, last = now - last, now
+            if self.debug is not None:
+                self.debug.flush()  # sends throttled plot / image updates, also while paused
             if not self.playing or self.agent is None:
                 continue
             end = len(self.agent[1].c2w) - 1
@@ -394,30 +462,74 @@ class Viewer:
             if self.kf_pos >= end:
                 self._set_playing(False)
 
+    def _set_camera_mode(self, mode: str) -> None:
+        self.camera_mode = mode
+        self._show_pose()
+
     def _show_pose(self, move_camera: bool = True) -> None:
         if self.agent is None:
             return
         layer, agent = self.agent
         R, t = interpolate_pose(agent.c2w, self.kf_pos)
+        follow = self.camera_mode != "Free" and move_camera
         self.follow_marker.wxyz = tf.SO3.from_matrix(R).wxyz
         self.follow_marker.position = t
-        self.follow_marker.visible = not (self.follow.value and move_camera)
+        # The marker shows where the agent is whenever the camera is not the agent itself.
+        self.follow_marker.visible = not (self.camera_mode == "Agent" and move_camera)
         k = int(self.kf_pos)
-        self.kf_info.content = f"Keyframe {k + 1} / {len(agent.c2w)} · frame {int(agent.kf_ids[k])}"
-        if self.follow.value and move_camera:
+        self.kf_info.content = (f"Keyframe {k + 1} / {len(agent.c2w)} · frame {int(agent.kf_ids[k])}"
+                                f" · camera: {self.camera_mode}")
+        if self.debug is not None and self.debug_key == layer.key:
+            self.debug.set_frame(int(round(self.kf_pos)))
+        if follow:
             orbit = float(np.clip(0.05 * layer.scale, 0.2, 5.0))
             for client in self.server.get_clients().values():
                 self._set_camera(client, R, t, orbit)
 
     def _set_camera(self, client: viser.ClientHandle, R: np.ndarray, t: np.ndarray, orbit: float) -> None:
-        up = self.up if self.level.value else -R[:, 1]
+        up = self.up
+        if self.camera_mode == "Agent":
+            if not self.level.value:
+                up = -R[:, 1]
+            position, look_at = t, t + R[:, 2] * orbit
+        else:
+            # Heading = viewing direction projected onto the ground plane, so pitch and roll do not shake the view.
+            fwd = R[:, 2] - (R[:, 2] @ self.up) * self.up
+            if np.linalg.norm(fwd) < 1e-3:  # looking straight up or down: use the camera's up vector instead
+                fwd = -R[:, 1] - (-R[:, 1] @ self.up) * self.up
+            fwd = fwd / np.linalg.norm(fwd)
+            if self.camera_mode == "Chase":
+                d = float(self.chase_distance.value)
+                position, look_at = t - fwd * d + self.up * 0.5 * d, t + fwd * 0.5 * d
+            else:  # Top-down: almost straight down, offset slightly backwards so the heading points up on screen
+                h = float(self.top_height.value)
+                position, look_at = t + self.up * h - fwd * 0.03 * h, t
         try:
             with client.atomic():
                 client.camera.up_direction = up
-                client.camera.position = t
-                client.camera.look_at = t + R[:, 2] * orbit
+                client.camera.position = position
+                client.camera.look_at = look_at
         except (AssertionError, ValueError):
             pass  # client has not reported its camera yet
+
+    # Debug tiles ------------------------------------------------------------------------------
+
+    def _update_debug(self, layer: RunLayer, agent: Agent) -> None:
+        """Shows the debug tiles of the selected agent's run, if it has debug data for this agent."""
+        debug = layer.run.debug
+        if debug is None or agent.id != 0 or debug.count != len(agent.c2w):
+            self._close_debug()
+            return
+        if self.debug_key == layer.key:
+            return
+        self._close_debug()
+        self.debug = DebugView(self.server, debug, layer.run.name)
+        self.debug_key = layer.key
+
+    def _close_debug(self) -> None:
+        if self.debug is not None:
+            self.debug.remove()
+        self.debug, self.debug_key = None, None
 
     def _on_snap(self, event: viser.GuiEvent) -> None:
         if event.client is None or not self.agent_entries:
@@ -439,7 +551,7 @@ class Viewer:
         self._syncing_slider = True
         self.kf_slider.value = k
         self._syncing_slider = False
-        self.follow.value = True
+        self.camera_mode = "Agent"
         self._show_pose()
 
     # View -----------------------------------------------------------------------------------
@@ -560,11 +672,13 @@ def main() -> None:
     parser.add_argument("--upload-port", type=int, default=None, help="Defaults to --port + 1")
     parser.add_argument("--max-splats", type=int, default=3_000_000)
     parser.add_argument("--min-opacity", type=float, default=0.05)
+    parser.add_argument("--max-points", type=int, default=4_000_000, help="Per point-cloud map")
     args = parser.parse_args()
     # Turn SIGTERM into a normal exit so the upload temp folder is cleaned up.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
-    viewer = Viewer(args.host, args.port, args.upload_port or args.port + 1, args.max_splats, args.min_opacity)
+    viewer = Viewer(args.host, args.port, args.upload_port or args.port + 1, args.max_splats, args.min_opacity,
+                    args.max_points)
     if args.paths:
         threading.Thread(target=viewer.load_paths, args=(args.paths,), daemon=True).start()
     try:

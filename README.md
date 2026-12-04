@@ -22,7 +22,7 @@ Or use the launcher, which picks runs from `runs/`, finds a free port and opens 
 
 Open http://127.0.0.1:8080. To load more data, drop files or whole run folders anywhere on the window, or paste a path into **Load > Path**.
 
-Options: `--port 8080`, `--upload-port` (default port + 1, receives dropped files), `--max-splats 3000000`, `--min-opacity 0.05`, `--host 127.0.0.1`.
+Options: `--port 8080`, `--upload-port` (default port + 1, receives dropped files), `--max-splats 3000000`, `--min-opacity 0.05`, `--max-points 4000000` (per point-cloud map), `--host 127.0.0.1`.
 
 ## Input
 
@@ -30,14 +30,39 @@ Put run folders in `runs/` (ignored by git) or pass them on the command line. A 
 
 ```
 <run>/
-  manifest.json      # lists maps; optional
+  manifest.json      # lists maps, optional map labels and debug data; optional
   trajectories.npz   # agent_ids, agent{i}_kf_ids, agent{i}_optimized_kf_c2w (K,4,4), same world frame as the maps
                      # optional ground truth: agent{i}_gt_kf_c2w (K,4,4), agent{i}_gt_c2w (all frames, for drawing)
   loops.npz          # src_pos, tgt_pos, accepted, intra, ... ; optional
-  maps/*.ply         # standard 3DGS PLY (binary little endian)
+  maps/*.ply         # standard 3DGS PLY, or a plain point cloud (x, y, z, optional red/green/blue); binary little endian
 ```
 
 A loose `.ply` becomes its own layer. If there is no manifest, `*_yup.ply` copies are skipped, because they are in a different frame than the poses.
+
+A PLY without the 3DGS fields is drawn as a point cloud (*Point size* under **View**). Above *Max points / map* a fixed random subset is shown.
+
+### Debug runs
+
+A manifest can name its maps and carry per-frame evaluation data for agent 0 (one entry per keyframe):
+
+```json
+{
+  "maps": ["maps/gs.ply", "maps/depth.ply", "maps/views.ply"],
+  "map_labels": {"maps/gs.ply": "3DGS", "maps/depth.ply": "Depth points", "maps/views.ply": "Views per point"},
+  "debug": {
+    "frames": "debug/frames.npz",
+    "images": {"render": "debug/render", "gt": "debug/gt", "error": "debug/error"},
+    "error_max": 0.4, "error_colormap": "inferno", "error_colorbar": "debug/error_colorbar.png"
+  }
+}
+```
+
+`frames.npz` holds `time_s`, `is_test`, `psnr`, `ssim`, `lpips` and optionally `turn_rate_dps`, `pose_err_px`, `brightness`, `person`, `vehicle`, `bike` (shares 0-1), `no_depth`, `sky` (shares 0-1). Images are `NNNN.jpg` by keyframe index. Such runs get two extra tiles (movable, dockable panels):
+
+- **Plots**: PSNR per image (train line, test dots) stacked over turn rate, brightness, moving objects and sky, with a red needle at the current frame through all rows.
+- **Images**: render | ground truth over error map | its color scale, for the current frame, with the frame's metrics.
+
+The tiles follow the *Keyframe* slider and playback. ~/mapping/debug/export_viewer_run.py on the cluster writes these folders.
 
 ## Controls
 
@@ -49,9 +74,11 @@ A loose `.ply` becomes its own layer. If there is no manifest, `*_yup.ply` copie
 | Frame everything | View > Frame all |
 | Gravity down | View > Gravity down (auto: mean camera up of all agents, snapped to the nearest world axis; override with *Up axis*) |
 | Follow an agent | Follow agent > pick agent, move the *Keyframe* slider or press *Play* |
+| Camera mode | Follow agent > *Camera*: Free, Agent (its view), Chase (above and behind, looking down at it), Top-down |
+| Switch maps | Layers > run > *Show map* (one click; the checkboxes below allow any mix) |
 | Best-quality view | Follow agent > Snap to nearest agent view (closest keyframe pose to the current camera) |
 
-With *Camera follows agent* off, a white frustum marks the agent's pose instead of moving your camera. *Level horizon* replaces the agent's roll with gravity up.
+In every camera mode except *Agent*, a frustum marks the agent's pose. *Chase distance* and *Top-down height* start from the scene size. *Level horizon* (agent view) replaces the agent's roll with gravity up; chase and top-down always follow the agent's heading on the ground plane.
 
 Each run in **Layers** has toggles for its maps, trajectories, keyframe frustums, accepted loops (magenta inter-agent, yellow intra-agent) and rejected loops (grey).
 

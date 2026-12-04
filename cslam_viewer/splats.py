@@ -1,4 +1,5 @@
-"""Loading 3DGS PLY files into the arrays viser's splat renderer expects."""
+"""Loading PLY maps: 3DGS PLYs into the arrays viser's splat renderer expects, plain point clouds
+(x, y, z and optional red, green, blue) into points and colors."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +60,37 @@ def read_ply_vertices(path: Path) -> np.ndarray:
     if fmt != "binary_little_endian":
         raise ValueError(f"{path.name}: only binary_little_endian PLY is supported (got {fmt})")
     return np.memmap(path, dtype=np.dtype(fields), mode="r", offset=offset, shape=(count,))
+
+
+@dataclass
+class Points:
+    centers: np.ndarray  # (N, 3) float32
+    colors: np.ndarray   # (N, 3) uint8
+    total: int           # points in the file before subsampling
+    bounds: np.ndarray   # (2, 3) robust min/max
+
+
+def is_splat_ply(path: Path) -> bool:
+    names = read_ply_vertices(path).dtype.names
+    return all(k in names for k in _REQUIRED)
+
+
+def load_points(path: Path, max_points: int, default_rgb=(170, 170, 170)) -> Points:
+    """Plain point cloud. Above max_points a fixed random subset is kept (same subset on every load)."""
+    v = read_ply_vertices(path)
+    if not all(k in v.dtype.names for k in ("x", "y", "z")):
+        raise ValueError(f"{path.name} has no x/y/z vertex properties")
+    keep = np.arange(len(v))
+    if len(v) > max_points:
+        keep = np.sort(np.random.default_rng(0).choice(len(v), max_points, replace=False))
+    sub = v[keep]
+    centers = np.stack([sub["x"], sub["y"], sub["z"]], axis=1).astype(np.float32)
+    if all(k in v.dtype.names for k in ("red", "green", "blue")):
+        colors = np.stack([sub["red"], sub["green"], sub["blue"]], axis=1).astype(np.uint8)
+    else:
+        colors = np.broadcast_to(np.array(default_rgb, np.uint8), centers.shape).copy()
+    bounds = np.percentile(centers, [1, 99], axis=0) if len(centers) else np.zeros((2, 3))
+    return Points(centers, colors, len(v), bounds)
 
 
 def load_splats(path: Path, max_splats: int, min_opacity: float) -> Splats:
